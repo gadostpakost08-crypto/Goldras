@@ -1,4 +1,4 @@
-"""GOLDEN. Четыре поста каждые два часа по Алматы."""
+"""GOLDEN. От одного до четырёх постов каждые два часа по Алматы."""
 
 import asyncio
 import base64
@@ -28,7 +28,7 @@ EDITION = "golden"
 COVER_PATH = Path(__file__).with_name("GOLDEN_Bot_640x360.png")
 OWNER_COMMANDS = (
     ("menu", "Панель GOLDEN"),
-    ("posts", "Четыре поста и их кнопки"),
+    ("posts", "Выбрать посты и настроить кнопки"),
     ("chats", "Выбрать группы"),
     ("addchat", "Подключить группу по ID"),
     ("preview", "Посмотреть посты в личке"),
@@ -73,6 +73,15 @@ def group_ids(text):
 def page_bounds(total, requested, size):
     pages = max(1, (total + size - 1) // size)
     return min(max(0, requested), pages - 1), pages
+
+
+def enabled_posts(posts):
+    """Сохраняем номера позиций. Старые посты без отметки включены."""
+    return {n: post for n, post in posts.items() if not post.get("disabled", False)}
+
+
+def post_count(count):
+    return f"{count} " + ("пост" if count == 1 else "поста" if count in (2, 3, 4) else "постов")
 
 
 def now():
@@ -258,6 +267,9 @@ class DB:
             str(r["n"]): json.loads(r["body"]) for r in self.all("SELECT * FROM golden_posts ORDER BY n")
         }
 
+    def active_posts(self):
+        return enabled_posts(self.posts())
+
     def save(self, n, post):
         assert n in range(1, 5)
         self.q(
@@ -266,6 +278,25 @@ class DB:
             n,
             dump(post),
         )
+
+    def set_post_enabled(self, n, enabled):
+        """Флаг хранится с постом, отдельно от параметров Telegram."""
+        with self.tx():
+            posts = self.posts()
+            post = posts.get(str(n))
+            if not post or (not post.get("disabled")) == enabled:
+                return
+            if enabled:
+                post.pop("disabled", None)
+            else:
+                post["disabled"] = True
+                self.q(
+                    "UPDATE golden_jobs SET state='skip',detail='Пост выключен' WHERE n=? AND state='wait'",
+                    n,
+                )
+                if not enabled_posts(posts):
+                    self._pause()
+            self.save(n, post)
 
     def rooms(self):
         return self.all("SELECT * FROM golden_rooms ORDER BY selected DESC,title,cid")
@@ -348,15 +379,18 @@ class DB:
                 self.cancel(cid)
 
     def start(self, t):
-        if self.settings()["due"] or len(self.posts()) != 4 or not self.active_count():
+        if self.settings()["due"] or not self.active_posts() or not self.active_count():
             return False
         self.q("UPDATE golden_settings SET due=? WHERE id=1", next_slot(t))
         return True
 
     def pause(self):
         with self.tx():
-            self.q("UPDATE golden_settings SET due=0 WHERE id=1")
-            self.cancel()
+            self._pause()
+
+    def _pause(self):
+        self.q("UPDATE golden_settings SET due=0 WHERE id=1")
+        self.cancel()
 
     def tick(self, t):
         due = self.settings()["due"]
@@ -364,7 +398,7 @@ class DB:
             return
         if t >= due:
             with self.tx():
-                batch, rooms = self.posts(), self.active_count()
+                batch, rooms = self.active_posts(), self.active_count()
                 current = next_slot(t) - PERIOD
                 if due < current:
                     self.q(
@@ -378,8 +412,8 @@ class DB:
                     if t >= current + GRACE
                     else "Нет включённых чатов"
                     if not rooms
-                    else "Нужно 4 поста"
-                    if len(batch) != 4
+                    else "Нет включённых постов"
+                    if not batch
                     else ""
                 )
                 created = self.q(
@@ -389,15 +423,14 @@ class DB:
                     note,
                 )
                 if created.rowcount and not note:
-                    self.q(
-                        """INSERT INTO golden_jobs(slot,cid,n,state,mid,detail,ready)
-                              SELECT ?,r.cid,s.n,'wait',NULL,'',?
-                              FROM golden_rooms r CROSS JOIN
-                              (SELECT 1 AS n UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4) s
-                              WHERE r.consent=1 AND r.selected=1""",
-                        current,
-                        current,
-                    )
+                    # Задания создаются строго по снимку цикла, в том числе для позиций с пропусками.
+                    for n in batch:
+                        self.q(
+                            """INSERT INTO golden_jobs(slot,cid,n,state,mid,detail,ready)
+                               SELECT ?,cid,?,'wait',NULL,'',?
+                               FROM golden_rooms WHERE consent=1 AND selected=1""",
+                            current, int(n), current,
+                        )
                 self.q("UPDATE golden_settings SET due=? WHERE id=1", next_slot(t))
                 self.q("DELETE FROM golden_jobs WHERE slot<?", t - 90 * 86400)
                 self.q("DELETE FROM golden_runs WHERE slot<?", t - 90 * 86400)
@@ -416,7 +449,7 @@ class DB:
         total = self.one("SELECT COUNT(DISTINCT cid) AS n FROM golden_jobs WHERE slot=?", slot)["n"]
         page, pages = page_bounds(total, requested, REPORT_PAGE)
         jobs = self.all(
-            """SELECT j.cid,j.state,j.detail,r.title FROM golden_jobs j
+            """SELECT j.cid,j.n,j.state,j.detail,r.title FROM golden_jobs j
                          LEFT JOIN golden_rooms r ON r.cid=j.cid
                          WHERE j.slot=? AND j.cid IN (
                              SELECT DISTINCT cid FROM golden_jobs WHERE slot=? ORDER BY cid LIMIT ? OFFSET ?)
@@ -447,7 +480,8 @@ class DB:
         for cid in dict.fromkeys(j["cid"] for j in jobs):
             rows = [j for j in jobs if j["cid"] == cid]
             title = (rows[0]["title"] or "")[:45]
-            lines.append(f"\n{title} · {cid}\n" + "  ".join(icons[j["state"]] for j in rows))
+            marks = "  ".join(f"№{j['n']} {icons[j['state']]}" for j in rows)
+            lines.append(f"\n{title} · {cid}\n{marks}")
             for reason in dict.fromkeys(x["detail"] for x in rows if x["detail"]):
                 lines.append(
                     "   " + (reason[:51] + "…" if len(reason.encode("utf-16-le")) > 200 else reason)
@@ -964,7 +998,7 @@ class Bot:
     def dashboard(self):
         due = self.db.settings()["due"]
         active = self.db.active_count()
-        posts = self.db.posts()
+        posts = self.db.active_posts()
         count = len(posts)
         slots = " ".join("●" if str(i) in posts else "○" for i in range(1, 5))
         totals = self.summary()
@@ -972,8 +1006,8 @@ class Bot:
         hint = (
             f"Следующий цикл  ·  {stamp(due)}"
             if due and active
-            else "Заполни четыре позиции в «Постах»."
-            if count < 4
+            else "Добавь или включи хотя бы один пост в «Постах»."
+            if not count
             else "Пришли ID группы в личку или выбери её в «Чатах»."
             if not active
             else "Проверь посты и подтверди запуск."
@@ -981,7 +1015,7 @@ class Bot:
         problems = totals["fail"] + totals["unknown"] + totals["skip"]
         body = (
             f"{BRAND}\n{state}  ·  @{self.me['username']}\n\n"
-            f"Посты   {slots}   {count}/4     ·     Чаты   {active}\n"
+            f"В рассылке   {slots}   {post_count(count)}     ·     Чаты   {active}\n"
             f"Каждые 2 часа  ·  Алматы\n{hint}\n\n"
             f"За 24 ч  ·  Опубликовано {totals['sent']}  ·  Проблем {problems}"
         )
@@ -1195,15 +1229,15 @@ class Bot:
             rows.append([button(f"Проверить дальше · осталось {len(pending)}", "nextchat:" + nonce)])
         lines = [result for _, result in results]
         if any(ok for ok, _ in results):
-            posts = self.db.posts()
+            posts = self.db.active_posts()
             due = self.db.settings()["due"]
-            if len(posts) < 4:
-                lines.append(f"Заполнено постов · {len(posts)}/4. Для рассылки нужны все четыре.")
-                rows.append([button("Заполнить посты", "posts")])
+            if not posts:
+                lines.append("Для запуска добавь или включи хотя бы один пост.")
+                rows.append([button("Выбрать посты", "posts")])
             elif due:
-                lines.append(f"Следующая рассылка · {stamp(due)} по Алматы.")
+                lines.append(f"Следующая рассылка · {stamp(due)} по Алматы · {post_count(len(posts))}.")
             else:
-                lines.append("Рассылка на паузе. Запуск действует для всех выбранных групп.")
+                lines.append(f"Рассылка на паузе. Каждая выбранная группа получит {post_count(len(posts))} за цикл.")
                 rows.append([button("Запустить рассылку", "start")])
         lines.append("Другие ID можно прислать сразу в этот чат.")
         return await self.tell("\n\n".join(lines), rows + [back], mid=mid)
@@ -1228,9 +1262,9 @@ class Bot:
                 state = "На паузе"
             else:
                 state = "Включено"
-            return await self.tell(
-                f"{BRAND}\n{state}. По 4 поста каждые 2 часа. Отключить — /disable.", cid=cid
-            )
+            count = len(self.db.active_posts())
+            info = f"Каждые 2 часа — {post_count(count)}." if count else "Нет включённых постов."
+            return await self.tell(f"{BRAND}\n{state}. {info} Отключить — /disable.", cid=cid)
         if not room or not room["consent"]:
             return await self.tell("Рассылка уже отключена.", cid=cid)
         self.db.consent(cid, "", False)
@@ -1372,12 +1406,13 @@ class Bot:
         names = "\n".join(
             f"{r['title'][:45]}  ·  {r['cid']}" for r in rooms[page * CHECK_PAGE : (page + 1) * CHECK_PAGE]
         )
+        numbers = ", ".join(f"№{n}" for n in posts)
         text = (
             f"{BRAND}   /   Запуск\n\nЗапустить рассылку в выбранные группы?\n"
-            "По 4 поста каждые 2 часа, всего 48 в сутки на группу. Первый цикл  ·  "
-            + stamp(next_slot(now()))
-            + " по Алматы.\n\n"
-            + f"Групп · {len(rooms)}     Страница {page + 1} из {pages}\n\n{names}"
+            f"Каждые 2 часа · {post_count(len(posts))} ({numbers})\n"
+            f"За полные сутки на группу · {len(posts) * (86400 // PERIOD)}\n"
+            f"Первый цикл · {stamp(next_slot(now()))} по Алматы.\n\n"
+            f"Групп · {len(rooms)}     Страница {page + 1} из {pages}\n\n{names}"
         )
         rows = navigation(page, pages, lambda p: f"targets:{nonce}:{p}")
         rows += [[button(f"Подтвердить запуск · {len(rooms)}", "go:" + nonce)], BACK]
@@ -1610,34 +1645,54 @@ class Bot:
             except ValueError as e:
                 return await self.tell(str(e), [BACK])
             text = "✓ Данные восстановлены. Рассылка на паузе. Снова пришли ID групп в личку и проверь предпросмотр."
-        elif key == "posts":
+        elif key == "posts" or re.fullmatch(r"postset:[1-4]:[01]", key):
+            if action == "postset":
+                number, flag = token.split(":")
+                db.set_post_enabled(int(number), flag == "1")
             posts = db.posts()
+            active = enabled_posts(posts)
+            running = bool(db.settings()["due"])
             kinds = {
                 "sendPhoto": "Фото",
                 "sendMessage": "Текст",
                 "sendVideo": "Видео",
                 "sendAnimation": "GIF",
             }
-            text = BRAND + "   /   Посты     " + str(len(posts)) + " из 4\n"
+            text = f"{BRAND}   /   Посты\nВ рассылке · {post_count(len(active))}"
+            text += "   ·   По расписанию\n" if running else "   ·   На паузе\n"
             for n, p in posts.items():
                 data = p["params"]
                 excerpt = " ".join((data.get("text") or data.get("caption") or "Без подписи").split())
                 text += (
-                    f"\n{n}   {kinds[p['method']]}   ·   "
+                    f"\n{'✓' if n in active else '○'}  №{n}   {kinds[p['method']]}   ·   "
                     + excerpt[:47]
                     + ("…" if len(excerpt) > 47 else "")
                 )
-            text += (
-                "\n\nСлева — замена поста, справа — его кнопки. Изменения действуют со следующего цикла."
-            )
+            if not posts:
+                text += "\nДобавь от 1 до 4 постов. Можно начать с любой позиции."
+            elif not active:
+                text += "\n\nВключи хотя бы один пост и подтверди запуск через /run."
+            else:
+                text += "\n\nОтправляю только отмеченные ✓ посты по порядку номеров."
+                if running:
+                    text += " Новые и изменённые посты попадут в следующий цикл."
+                    if len(active) == 1:
+                        text += " Если выключить последний пост, рассылка встанет на паузу."
             rows = []
             for n in range(1, 5):
                 p = posts.get(str(n))
                 row = [button(f"{n}   ·   " + (kinds[p["method"]] if p else "Добавить"), f"edit:{n}")]
                 if p:
-                    row.append(button(f"🔗 Кнопки · {sum(map(len, keyboard(p)))}", f"links:{n}"))
+                    row.append(button(f"Кнопки · {sum(map(len, keyboard(p)))}", f"links:{n}"))
+                    on = str(n) in active
+                    row.append(button("Выключить" if on else "Включить", f"postset:{n}:{int(not on)}"))
                 rows.append(row)
-            rows += [[button("Посмотреть все", "preview")], BACK]
+            if active:
+                controls = [button("Предпросмотр", "preview")]
+                if not running:
+                    controls.append(button("Запустить", "start"))
+                rows.append(controls)
+            rows.append(BACK)
         elif key in ("links:1", "links:2", "links:3", "links:4"):
             p = db.posts().get(key[-1])
             if not p:
@@ -1649,11 +1704,21 @@ class Bot:
             text = f"{BRAND}   /   Пост {n}\n\nПришли текст, фото, видео или GIF с подписью. Кнопки со ссылками можно добавить после предпросмотра."
             rows = [[button("Отмена", "posts")]]
         elif key.startswith("save:"):
-            db.save(old[1], old[3])
-            text = f"✓  Пост {old[1]} сохранён. Заполнено {len(db.posts())} из 4."
+            n, post = old[1], old[3]
+            # Замена текста, медиа или кнопок не включает ранее выключенную позицию.
+            if db.posts().get(str(n), {}).get("disabled"):
+                post = dict(post, disabled=True)
+            db.save(n, post)
+            state = " Позиция остаётся выключенной." if post.get("disabled") else ""
+            text = f"✓  Пост {n} сохранён.{state}\nВ рассылке · {post_count(len(db.active_posts()))}."
             rows = [[button("К постам", "posts"), button("Предпросмотр", "preview")], BACK]
         elif key == "preview":
-            posts = db.posts()
+            posts = db.active_posts()
+            if not posts:
+                return await self.tell(
+                    "Добавь или включи хотя бы один пост для предпросмотра.",
+                    [[button("К постам", "posts")], BACK], mid=mid,
+                )
             issues = []
             for n, post in posts.items():
                 try:
@@ -1664,7 +1729,7 @@ class Bot:
                     return await self.tell(f"Не удалось показать пост {n}. Проверь его в /posts.", [BACK])
                 await asyncio.sleep(GAP)
             return await self.tell(
-                "\n".join([f"Предпросмотр   ·   {len(posts)} / 4\nПубликаций в чаты не было.", *issues]),
+                "\n".join([f"Предпросмотр   ·   {post_count(len(posts))}\nПубликаций в чаты не было.", *issues]),
                 [[button("Изменить", "posts")], BACK],
             )
         elif key == "addchat":
@@ -1708,16 +1773,16 @@ class Bot:
         elif key == "start":
             if db.settings()["due"]:
                 return await self.screen("home", mid)
-            posts, rooms = db.posts(), db.active()
-            if len(posts) != 4 or not rooms:
+            posts, rooms = db.active_posts(), db.active()
+            if not posts or not rooms:
                 return await self.tell(
-                    "Нужны четыре поста и хотя бы один разрешённый чат с галочкой.",
+                    "Для запуска нужен хотя бы один включённый пост и один выбранный чат.",
                     [[button("Посты", "posts"), button("Чаты", "rooms:0")], BACK],
                     mid=mid,
                 )
             return await self.start_menu(posts, rooms, mid)
         elif key.startswith("go:"):
-            if old[1] != (db.posts(), db.active()) or not db.start(now()):
+            if old[1] != (db.active_posts(), db.active()) or not db.start(now()):
                 return await self.tell("Настройки изменились. Проверь /menu.")
             return await self.screen("home", mid)
         elif key == "pause":
@@ -1742,7 +1807,8 @@ class Bot:
             text, rows = self.report_card(int(slot), int(number or 0))
         elif key == "help":
             text = (
-                BRAND + "   /   Как начать\n\n1. В /posts заполни четыре позиции и сохрани каждый пост.\n"
+                BRAND + "   /   Как начать\n\n1. В /posts добавь от 1 до 4 постов. "
+                "Пустые и выключенные позиции пропускаются. Выключенный пост можно вернуть без повторной загрузки.\n"
                 f"2. Пришли в личку ID группы, где бот @{self.me['username']} назначен администратором.\n"
                 "3. Проверь «Предпросмотр». Если рассылка на паузе, нажми «Запустить рассылку» и подтверди список.\n\n"
                 "Публикации в 00, 02, 04 … 22 по Алматы. /pause ставит всё на паузу. "
@@ -1842,7 +1908,10 @@ class Bot:
                     )
             with db.tx():
                 r = db.room(cid)
-                if state == "wait" and (not r["selected"] or not r["consent"] or not db.settings()["due"]):
+                if state == "wait" and (
+                    not r["selected"] or not r["consent"] or not db.settings()["due"]
+                    or str(n) not in db.active_posts()
+                ):
                     state, detail = "skip", "Отключено"
                 db.q(
                     """UPDATE golden_jobs SET state=?,mid=?,detail=?,ready=?
