@@ -57,12 +57,6 @@ ID_TRANSLATION = str.maketrans(
     }
 )
 ADMIN_ROLES = ("creator", "administrator")
-POST_RIGHTS = {
-    "sendMessage": ("can_send_messages", "текст"),
-    "sendPhoto": ("can_send_photos", "фото"),
-    "sendVideo": ("can_send_videos", "видео"),
-    "sendAnimation": ("can_send_other_messages", "GIF"),
-}
 # Одновременно обслуживаем ограниченное число групп. Остальные ждут в БД.
 WORKERS = 20
 
@@ -469,11 +463,7 @@ class Failure(Exception):
 
 
 class GroupDenied(Exception):
-    """Telegram подтвердил отсутствие доступа к группе или к нужным типам постов."""
-
-
-class AdminCheckUnavailable(Failure):
-    """Не удалось подтвердить роль человека, когда бот — обычный участник."""
+    """Telegram подтвердил, что группа или права бота не подходят для рассылки."""
 
 
 def is_group_admin(admins, uid):
@@ -484,30 +474,7 @@ def is_group_admin(admins, uid):
     )
 
 
-def check_send_rights(member, permissions, posts):
-    role = member.get("status")
-    if role in ("left", "kicked") or member.get("is_member") is False:
-        raise GroupDenied("Бота нет в группе. Добавь его и пришли ID ещё раз.")
-    if role in ADMIN_ROLES:
-        return
-    if role == "restricted":
-        if member.get("is_member") is not True:
-            raise GroupDenied("У бота нет доступа к группе.")
-        permissions = member
-    elif role != "member":
-        raise Failure(0)
-    if not isinstance(permissions, dict):
-        raise Failure(0)
-    methods = {post["method"] for post in posts.values()} or {"sendMessage"}
-    blocked = [name for method, (key, name) in POST_RIGHTS.items()
-               if method in methods and permissions.get(key) is not True]
-    if blocked:
-        raise GroupDenied("Боту запрещено отправлять " + ", ".join(blocked) + ".")
-
-
 def access_failure(error):
-    if isinstance(error, AdminCheckUnavailable):
-        return "Telegram не подтвердил роль владельца панели. Повтори проверку позже."
     if error.code == 429:
         return f"Telegram ограничил запросы. Повтори через {max(error.retry, 1)} сек."
     if error.code == 403:
@@ -1007,7 +974,7 @@ class Bot:
             if due and active
             else "Заполни четыре позиции в «Постах»."
             if count < 4
-            else "Пришли ID своей группы в личку или выбери её в «Чатах»."
+            else "Пришли ID группы в личку или выбери её в «Чатах»."
             if not active
             else "Проверь посты и подтверди запуск."
         )
@@ -1030,7 +997,25 @@ class Bot:
         t = time.monotonic()
         return t - self.heartbeat < 30 and t - self.polled < 90 and self.db.one("SELECT 1 AS ok")["ok"] == 1
 
-    async def group_access(self, cid, posts):
+    def check_bot_admin(self, member):
+        """Роль в группе проверяем у самого бота. ADMIN_ID даёт доступ к личной панели."""
+        if (
+            not isinstance(member, dict)
+            or not isinstance(member.get("user"), dict)
+            or member["user"].get("id") != self.me["id"]
+        ):
+            raise Failure(0)
+        role = member.get("status")
+        username = "@" + self.me["username"]
+        if role in ("left", "kicked") or member.get("is_member") is False:
+            raise GroupDenied(f"Бота {username} нет в группе. Добавь его как администратора и пришли ID ещё раз.")
+        if role in ADMIN_ROLES:
+            return
+        if role in ("member", "restricted"):
+            raise GroupDenied(f"Назначь бота {username} администратором группы и пришли ID ещё раз.")
+        raise Failure(0)
+
+    async def group_access(self, cid):
         """Одна проверка для добавления, диагностики и отправки. Без пробного поста."""
         chat = await self.api("getChat", chat_id=cid)
         if not isinstance(chat, dict) or chat.get("id") != cid:
@@ -1038,47 +1023,8 @@ class Bot:
         if chat.get("type") not in ("group", "supergroup"):
             raise GroupDenied("Нужен ID группы или супергруппы.")
         member = await self.api("getChatMember", chat_id=cid, user_id=self.me["id"])
-        if (
-            not isinstance(member, dict)
-            or not isinstance(member.get("user"), dict)
-            or member["user"].get("id") != self.me["id"]
-        ):
-            raise Failure(0)
-        check_send_rights(member, chat.get("permissions"), posts)
-        title = chat.get("title") or str(cid)
-        # Публикации только в группах, которыми управляет владелец панели.
-        await self.verify_group_manager(cid)
-        return title, 0 if member["status"] in ADMIN_ROLES else chat.get("slow_mode_delay", 0)
-
-    async def verify_group_manager(self, cid):
-        try:
-            admins = await self.api("getChatAdministrators", chat_id=cid)
-        except Failure as error:
-            if error.code not in (400, 403):
-                raise
-            admins = None
-        if is_group_admin(admins, self.owner):
-            return
-        # Отсутствие ID в списке само по себе не доказывает отсутствие прав.
-        try:
-            owner = await self.api("getChatMember", chat_id=cid, user_id=self.owner)
-        except Failure as error:
-            if error.code in (400, 403):
-                raise AdminCheckUnavailable(0) from error
-            raise
-        if is_group_admin([owner], self.owner):
-            return
-        if (
-            not isinstance(owner, dict)
-            or not isinstance(owner.get("user"), dict)
-            or owner["user"].get("id") != self.owner
-            or owner.get("status") not in ("member", "restricted", "left", "kicked")
-        ):
-            raise AdminCheckUnavailable(0)
-        raise GroupDenied(
-            f"Аккаунт {self.owner} не является администратором группы. "
-            f"Подключай только группы, которыми управляешь."
-        )
+        self.check_bot_admin(member)
+        return chat.get("title") or str(cid)
 
     async def diagnostics(self, check=False, group_page=None):
         t = time.monotonic()
@@ -1109,13 +1055,11 @@ class Bot:
             if last["note"]:
                 lines.append(last["note"])
         if check:
-            posts = self.db.posts()
-
             async def inspect(r):
                 prefix = "\n" + r["title"][:30] + "   ·   "
                 try:
-                    _, delay = await self.group_access(r["cid"], posts)
-                    return prefix + "доступ есть ✓" + (f" · медленный режим {delay} с" if delay else "")
+                    await self.group_access(r["cid"])
+                    return prefix + "бот — администратор ✓"
                 except GroupDenied as error:
                     return prefix + str(error)
                 except Failure as error:
@@ -1212,9 +1156,9 @@ class Bot:
             [[button("Восстановить", "apply:" + nonce)], BACK],
         )
 
-    async def connect_one(self, cid, posts):
+    async def connect_one(self, cid):
         try:
-            title, _ = await self.group_access(cid, posts)
+            title = await self.group_access(cid)
         except GroupDenied as error:
             self.db.consent(cid, "", False)
             return False, f"✗  {cid}\n{error}"
@@ -1243,8 +1187,7 @@ class Bot:
         # Для коротких списков сразу выдаём результат по каждому ID.
         # Длинные списки проверяем страницами, не создавая неограниченное число запросов.
         current, pending = ids[:ROOM_PAGE], ids[ROOM_PAGE:]
-        posts = self.db.posts()
-        results = await asyncio.gather(*(self.connect_one(cid, posts) for cid in current))
+        results = await asyncio.gather(*(self.connect_one(cid) for cid in current))
         rows = []
         if pending:
             nonce = secrets.token_hex(8)
@@ -1252,6 +1195,7 @@ class Bot:
             rows.append([button(f"Проверить дальше · осталось {len(pending)}", "nextchat:" + nonce)])
         lines = [result for _, result in results]
         if any(ok for ok, _ in results):
+            posts = self.db.posts()
             due = self.db.settings()["due"]
             if len(posts) < 4:
                 lines.append(f"Заполнено постов · {len(posts)}/4. Для рассылки нужны все четыре.")
@@ -1406,7 +1350,7 @@ class Bot:
             text += "✓  Группа выбрана для рассылки. Нажми на название, чтобы изменить выбор."
         else:
             text += "Совпадений нет." if search else "Пока нет подключённых групп."
-        text += "\n\nПришли ID групп сюда, по одному на строку. Я подключу группы, в которых есть права на публикацию."
+        text += f"\n\nПришли ID групп, где бот @{self.me['username']} назначен администратором. По одному ID на строку."
         rows = [[button("＋  Добавить по ID", "addchat"), button("🔎  Найти", "findroom")]]
         rows += [
             [
@@ -1450,9 +1394,9 @@ class Bot:
             new = change["new_chat_member"]
             cid = change["chat"]["id"]
             room = self.db.room(cid)
-            if room and room["consent"] and new.get("status") in ("left", "kicked", "restricted"):
+            if room and room["consent"]:
                 try:
-                    check_send_rights(new, None, self.db.posts())
+                    self.check_bot_admin(new)
                 except GroupDenied as error:
                     self.db.consent(cid, "", False)
                     await self.tell(f"Публикации в группе {cid} отключены. {error}")
@@ -1728,8 +1672,8 @@ class Bot:
             text = (
                 BRAND
                 + "   /   Добавить по ID\n\nПришли ID групп, по одному на строку. Например, -1001234567890."
-                f"\n\nНужны твои права администратора группы и право @{self.me['username']} публиковать посты. "
-                "Подключение по ID разрешает регулярные публикации; /enable не нужен."
+                f"\n\nАдминистратором группы должен быть бот @{self.me['username']}. "
+                "Твоему аккаунту права в группе не нужны. При активной рассылке группа получит следующий цикл."
             )
             rows = [[button("‹  Чаты", "rooms:0")]]
         elif key == "findroom":
@@ -1753,7 +1697,7 @@ class Bot:
                 room = db.room(cid)
                 if flag == "1" and room and room["consent"]:
                     try:
-                        await self.group_access(cid, db.posts())
+                        await self.group_access(cid)
                     except GroupDenied as error:
                         db.consent(cid, "", False)
                         return await self.tell(str(error), [[button("‹  Чаты", "rooms:0")]], mid=mid)
@@ -1799,7 +1743,7 @@ class Bot:
         elif key == "help":
             text = (
                 BRAND + "   /   Как начать\n\n1. В /posts заполни четыре позиции и сохрани каждый пост.\n"
-                "2. Пришли в личку ID группы, где ты администратор, а бот имеет право отправлять все посты.\n"
+                f"2. Пришли в личку ID группы, где бот @{self.me['username']} назначен администратором.\n"
                 "3. Проверь «Предпросмотр». Если рассылка на паузе, нажми «Запустить рассылку» и подтверди список.\n\n"
                 "Публикации в 00, 02, 04 … 22 по Алматы. /pause ставит всё на паузу. "
                 "Отключить одну группу можно в ней через /disable.\n\n"
@@ -1846,7 +1790,7 @@ class Bot:
             # Пока Telegram отвечает, чат могут отключить. Поэтому сначала
             # проверяем права, затем атомарно проверяем выбор и занимаем задание.
             try:
-                await self.group_access(cid, posts)
+                await self.group_access(cid)
             except GroupDenied as error:
                 db.skip_group(slot, cid, str(error), revoke=True)
                 return
